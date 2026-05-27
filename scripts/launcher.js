@@ -115,10 +115,10 @@ async function main() {
     console.log('\n🔌 Reminder: Ensure the Figma plugin is installed!');
     console.log(`   Path to manifest: ${path.resolve('src/claude_mcp_plugin/manifest.json')}`);
 
-    // 4. Start Socket Server
-    console.log('\n🚀 Starting Socket Server...');
-    const startCmd = engine === 'npm' ? 'node' : engine;
-    const startArgs = engine === 'npm' ? ['dist/socket.js'] : ['run', 'socket'];
+    // 4. Start the native MCP stack
+    console.log('\n🚀 Starting native MCP stack...');
+    const startCmd = 'node';
+    const startArgs = ['scripts/native-bootstrap.js'];
 
     const child = spawn(startCmd, startArgs, {
         stdio: 'inherit',
@@ -126,7 +126,7 @@ async function main() {
     });
 
     child.on('exit', (code) => {
-        console.log(`\n👋 Socket server exited with code ${code}`);
+        console.log(`\n👋 Native bootstrap exited with code ${code}`);
         process.exit(code);
     });
 }

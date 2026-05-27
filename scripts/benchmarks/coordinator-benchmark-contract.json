@@ -1,0 +1,78 @@
+{
+  "name": "figma-coordinator-benchmark",
+  "outputSchemaVersion": "figma-coordinator-benchmark/v1",
+  "metricGroups": [
+    "command_latency",
+    "queue_efficiency",
+    "memory_process_footprint",
+    "correctness_accuracy",
+    "reliability",
+    "security_posture",
+    "cross_host_parity"
+  ],
+  "scenarios": [
+    {
+      "name": "status-latency",
+      "description": "Probe coordinator status latency, endpoint availability, schema keys, and local process RSS.",
+      "metricGroups": [
+        "command_latency",
+        "memory_process_footprint",
+        "reliability",
+        "cross_host_parity"
+      ]
+    },
+    {
+      "name": "synthetic-queue-contention",
+      "description": "Exercise deterministic per-host/per-channel queue contention without requiring live Figma.",
+      "metricGroups": [
+        "queue_efficiency",
+        "correctness_accuracy",
+        "cross_host_parity"
+      ]
+    },
+    {
+      "name": "auth-surface",
+      "description": "Record auth benchmark readiness and require live rejection checks once coordinator control endpoints exist.",
+      "metricGroups": [
+        "security_posture",
+        "reliability",
+        "cross_host_parity"
+      ]
+    }
+  ],
+  "outputJsonl": {
+    "requiredFields": [
+      "schemaVersion",
+      "scenario",
+      "metricGroups"
+    ],
+    "targetFields": [
+      "name",
+      "baseUrl"
+    ],
+    "latencySummaryFields": [
+      "count",
+      "min",
+      "max",
+      "p50",
+      "p95",
+      "p99"
+    ]
+  },
+  "thresholds": {
+    "mediumP95LatencyRegressionRatio": 1.1,
+    "highP95LatencyRegressionRatio": 1.25,
+    "idleRssGrowthRegressionRatio": 1.1,
+    "hardFailureCounters": [
+      "duplicateExecutionCount",
+      "wrongChannelCount",
+      "unauthenticatedMutationCount",
+      "schemaMismatchCount"
+    ]
+  },
+  "exactCommands": {
+    "syntheticParity": "node scripts/benchmarks/coordinator-benchmark.cjs --scenarios synthetic-queue-contention --targets mac=http://127.0.0.1:3055,win19=http://win19.local:3055",
+    "liveSingleTarget": "node scripts/benchmarks/coordinator-benchmark.cjs --iterations 5 --target mac=http://127.0.0.1:3055",
+    "dualHostParity": "node scripts/benchmarks/coordinator-benchmark.cjs --iterations 5 --targets mac=http://127.0.0.1:3055,win19=http://win19.local:3055 --jsonl /tmp/figma-coordinator-benchmark.jsonl"
+  }
+}

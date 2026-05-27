@@ -1,24 +1,23 @@
 {
   "name": "Claude Talk to Figma Plugin",
-  "id": "claude-mcp-plugin",
+  "id": "3055003846000000001",
   "api": "1.0.0",
   "main": "code.js",
   "ui": "ui.html",
   "editorType": [
-    "figma",
-    "figjam"
+    "figma"
   ],
   "permissions": ["teamlibrary"],
   "networkAccess": {
     "allowedDomains": [
-      "https://google.com"
+      "none"
     ],
     "devAllowedDomains": [
       "http://localhost:3055",
-      "ws://localhost:3055"
+      "ws://localhost:3055",
+      "https://localhost:3056",
+      "wss://localhost:3056"
     ]
   },
-  "documentAccess": "dynamic-page",
-  "enableProposedApi": true,
-  "enablePrivatePluginApi": true
+  "documentAccess": "dynamic-page"
 }

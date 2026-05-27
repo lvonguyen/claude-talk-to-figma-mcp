@@ -54,22 +54,14 @@ try {
   console.error('Creating new configuration.');
 }
 
-// Check if bun is installed
-let useBun = false;
-try {
-  execSync('bun --version', { stdio: 'ignore' });
-  useBun = true;
-  console.log('Bun detected on the system.');
-} catch (e) {
-  console.log('Bun is not installed. Using npx as an alternative.');
-}
+const httpPort = Number(process.env.FIGMA_MCP_HTTP_PORT || 3846);
+const endpointUrl = `http://127.0.0.1:${httpPort}/mcp`;
 
 // Add MCP configuration
-// Use -p to install the package, then run the server binary (not the launcher)
 config.mcpServers = config.mcpServers || {};
 config.mcpServers['ClaudeTalkToFigma'] = {
-  command: 'npx',
-  args: ['-p', `${packageName}@latest`, `${packageName}-server`]
+  type: 'http',
+  url: endpointUrl
 };
 
 console.log('Updated configuration for ClaudeTalkToFigma:');
@@ -83,9 +75,10 @@ try {
   console.log('\nTo use this MCP in Claude Desktop:');
   console.log('1. Restart Claude Desktop if it\'s running');
   console.log('2. Open Claude Desktop and select "ClaudeTalkToFigma" from the MCPs list');
-  console.log(`3. Start the WebSocket server: npx ${packageName}-socket`);
-  console.log('4. Install and run the Figma plugin');
+  console.log('3. Start the native stack: bun run native:bootstrap');
+  console.log(`4. Confirm the MCP endpoint is healthy at ${endpointUrl}`);
+  console.log('5. Install and run the Figma plugin');
 } catch (e) {
   console.error(`Error writing configuration: ${e.message}`);
   console.error(`Make sure you have write permissions for: ${configPath}`);
-} 
+}

@@ -268,8 +268,12 @@
             connected: false,
             socket: null,
             serverPort: 3055,
+            endpoint: null,
             pendingRequests: new Map(),
             channel: null,
+            reconnectAttempts: 0,
+            reconnectTimer: null,
+            manualDisconnect: false,
           };
 
           // Cache DOM elements
@@ -307,6 +311,135 @@
 
           // Figma messages
           window.onmessage = (event) => this.handleFigmaMessage(event.data.pluginMessage);
+
+          this.restorePersistedChannel();
+          this.connect(this.state.serverPort, { reason: "ui-init", auto: true });
+        }
+
+        clearReconnectTimer() {
+          if (this.state.reconnectTimer) {
+            clearTimeout(this.state.reconnectTimer);
+            this.state.reconnectTimer = null;
+          }
+        }
+
+        getLocalStorage() {
+          try {
+            return window.localStorage;
+          } catch (_error) {
+            return null;
+          }
+        }
+
+        restorePersistedChannel() {
+          const storage = this.getLocalStorage();
+          if (!storage) {
+            return;
+          }
+
+          try {
+            const savedChannel = storage.getItem("claude_mcp_channel");
+            if (savedChannel && savedChannel.trim()) {
+              this.state.channel = savedChannel.trim();
+            }
+          } catch (_error) {
+            // Figma may disable storage in plugin iframes; persistence is optional.
+          }
+        }
+
+        persistChannel(channelName) {
+          const storage = this.getLocalStorage();
+          if (!storage) {
+            return;
+          }
+
+          try {
+            storage.setItem("claude_mcp_channel", channelName);
+          } catch (_error) {
+            // Figma may disable storage in plugin iframes; persistence is optional.
+          }
+        }
+
+        /**
+         * Negotiate which socket listener to use. The Figma web app (browser)
+         * runs over https, so it can only reach the wss:// listener; Figma
+         * Desktop uses the plain ws:// listener. We probe the TLS endpoint
+         * first and fall back to plain ws, caching the winner for the session.
+         */
+        async resolveEndpoint(port) {
+          if (this.state.endpoint) return this.state.endpoint;
+          const candidates = [
+            { secure: true, wsPort: 3056 },
+            { secure: false, wsPort: port || 3055 },
+          ];
+          for (const c of candidates) {
+            const httpProto = c.secure ? "https" : "http";
+            try {
+              const r = await fetch(`${httpProto}://localhost:${c.wsPort}/status`);
+              if (r.ok) {
+                this.state.endpoint = {
+                  wsUrl: `${c.secure ? "wss" : "ws"}://localhost:${c.wsPort}`,
+                  httpUrl: `${httpProto}://localhost:${c.wsPort}`,
+                  port: c.wsPort,
+                  secure: c.secure,
+                };
+                return this.state.endpoint;
+              }
+            } catch (_e) {
+              // listener not present on this scheme/port — try the next candidate
+            }
+          }
+          // Nothing answered yet (server may be down) — assume plain ws and let
+          // the reconnect loop re-probe once the relay is back.
+          return {
+            wsUrl: `ws://localhost:${port || 3055}`,
+            httpUrl: `http://localhost:${port || 3055}`,
+            port: port || 3055,
+            secure: false,
+          };
+        }
+
+        async probeServer(port) {
+          const baseUrl = this.state.endpoint?.httpUrl || `http://localhost:${port}`;
+          try {
+            const response = await fetch(`${baseUrl}/status`);
+            if (!response.ok) {
+              throw new Error(`Status returned ${response.status}`);
+            }
+            return await response.json();
+          } catch (error) {
+            return {
+              error: error?.message || "Socket status unavailable",
+            };
+          }
+        }
+
+        buildUnavailableMessage(port, status, fallbackLabel = "Connection unavailable") {
+          if (!status || status.error) {
+            return `${fallbackLabel}.<br>Claude MCP socket is unavailable on localhost:${port}. Start <code>bun run socket</code> and reopen the plugin.`;
+          }
+
+          if (status.availability?.recommendedAction) {
+            return `${fallbackLabel}.<br>${status.availability.recommendedAction}`;
+          }
+
+          return `${fallbackLabel}.<br>Socket is reachable on localhost:${port}, but the native plugin channel is not active yet.`;
+        }
+
+        scheduleReconnect(port, reason) {
+          if (this.state.manualDisconnect) {
+            return;
+          }
+
+          this.clearReconnectTimer();
+          this.state.reconnectAttempts += 1;
+          const delayMs = Math.min(1000 * Math.pow(2, this.state.reconnectAttempts - 1), 10000);
+          this.updateStatus(false, `${reason}<br>Retrying automatically in ${Math.round(delayMs / 1000)}s…`);
+          this.ui.connectionStatus.className = "mcp-plugin__connection-status info";
+
+          this.state.reconnectTimer = setTimeout(() => {
+            this.connect(port, { reason: "auto-reconnect", auto: true });
+          }, delayMs);
         }
 
         /**
@@ -331,25 +464,36 @@
         /**
          * Connect to WebSocket server
          */
-        async connect(port = 3055) {
+        async connect(port = 3055, options = {}) {
           try {
             if (this.state.connected && this.state.socket) {
               this.updateStatus(true, "Already connected to server");
               return;
             }
 
+            if (this.state.socket) {
+              return;
+            }
+
+            this.clearReconnectTimer();
+            this.state.manualDisconnect = false;
+
             this.updateStatus(false, "Connecting...");
             this.ui.connectionStatus.className = "mcp-plugin__connection-status info";
             
+            const endpoint = await this.resolveEndpoint(port);
+            port = endpoint.port;
             this.state.serverPort = port;
-            this.state.socket = new WebSocket(`ws://localhost:${port}`);
+            const socket = new WebSocket(endpoint.wsUrl);
+            this.state.socket = socket;
 
-            this.state.socket.onopen = () => {
-              const channelName = this.generateChannelName();
+            socket.onopen = () => {
+              const channelName = this.state.channel || this.generateChannelName();
               console.log("Joining channel:", channelName);
               this.state.channel = channelName;
+              this.persistChannel(channelName);
 
-              this.state.socket.send(
+              socket.send(
                 JSON.stringify({
                   type: "join",
                   channel: channelName.trim(),
@@ -357,7 +501,7 @@
               );
             };
 
-            this.state.socket.onmessage = (event) => {
+            socket.onmessage = (event) => {
               try {
                 const data = JSON.parse(event.data);
                 console.log("Received message:", data);
@@ -365,7 +509,11 @@
                 if (data.type === "system") {
                   if (data.message && data.message.result) {
                     this.state.connected = true;
+                    this.state.reconnectAttempts = 0;
+                    this.clearReconnectTimer();
                     const channelName = data.channel;
+                    this.state.channel = channelName;
+                    this.persistChannel(channelName);
                     this.updateStatus(
                       true,
                       `Connected on port ${port}!<br>Copy the channel ID: <span class="mcp-plugin__channel-name" title="Click to copy">${channelName}</span>`
@@ -384,7 +532,7 @@
                 } else if (data.type === "error") {
                   console.error("Error:", data.message);
                   this.updateStatus(false, `Error: ${data.message}`);
-                  this.state.socket.close();
+                  socket.close();
                 }
 
                 this.handleSocketMessage(data);
@@ -393,17 +541,34 @@
               }
             };
 
-            this.state.socket.onclose = () => {
+            socket.onclose = async () => {
+              if (this.state.socket === socket) {
+                this.state.socket = null;
+              }
               this.state.connected = false;
-              this.state.socket = null;
-              this.updateStatus(false, "Disconnected from server…<br>Try to reconnect clicking the button");
+              // Force re-negotiation on reconnect in case the relay restarted
+              // on a different scheme/port (e.g. wss enabled since last connect).
+              this.state.endpoint = null;
+
+              if (this.state.manualDisconnect) {
+                this.updateStatus(false, "Disconnected from server");
+                return;
+              }
+
+              const status = await this.probeServer(port);
+              const message = this.buildUnavailableMessage(
+                port,
+                status,
+                "Disconnected from server"
+              );
+              this.scheduleReconnect(port, message);
             };
 
-            this.state.socket.onerror = (error) => {
+            socket.onerror = async (error) => {
               console.error("WebSocket error:", error);
-              this.updateStatus(false, "Connection error");
+              const status = await this.probeServer(port);
+              this.updateStatus(false, this.buildUnavailableMessage(port, status, "Connection error"));
               this.state.connected = false;
-              this.state.socket = null;
             };
           } catch (error) {
             console.error("Connection error:", error);
@@ -419,6 +584,8 @@
          */
         disconnect() {
           if (this.state.socket) {
+            this.state.manualDisconnect = true;
+            this.clearReconnectTimer();
             this.updateStatus(false, "Disconnecting...");
             this.ui.connectionStatus.className = "mcp-plugin__connection-status info";
             this.state.socket.close();
@@ -477,7 +644,7 @@
               this.updateStatus(message.connected, message.message);
               break;
             case "auto-connect":
-              this.connect();
+              this.connect(this.state.serverPort, { reason: "figma-run", auto: true });
               break;
             case "auto-disconnect":
               this.disconnect();

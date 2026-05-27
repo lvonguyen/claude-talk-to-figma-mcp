@@ -1,4 +1,5 @@
 import { Server, ServerWebSocket } from "bun";
+import { existsSync } from "fs";
 
 // Enhanced logging system
 const logger = {
@@ -16,8 +17,37 @@ const logger = {
   }
 };
 
+const IDLE_TTL_MS = Number(process.env.FIGMA_MCP_IDLE_TTL_MS || 0);
+const IDLE_CHECK_MS = Number(process.env.FIGMA_MCP_IDLE_CHECK_MS || 30000);
+
+// Plain ws:// port — Figma Desktop and the Node MCP bridge connect here.
+const SOCKET_PORT = Number(process.env.FIGMA_SOCKET_PORT || process.env.FIGMA_MCP_SOCKET_PORT || 3055);
+// Separate wss:// port — only used when TLS is configured. The Figma *web app*
+// runs the plugin iframe on https://www.figma.com, so it cannot open an insecure
+// ws:// to localhost (mixed content + Chrome Private Network Access). We add a
+// SECOND listener here serving wss://, sharing all channel state with the ws://
+// listener so a browser client and the bridge still meet on the same channel.
+// The ws:// listener is left untouched, so Desktop and the bridge (which do not
+// trust the local mkcert CA) keep working with zero changes.
+const SOCKET_WSS_PORT = Number(process.env.FIGMA_SOCKET_WSS_PORT || process.env.FIGMA_MCP_SOCKET_WSS_PORT || 3056);
+
+function resolveTls(): { cert: ReturnType<typeof Bun.file>; key: ReturnType<typeof Bun.file> } | undefined {
+  const certsDir = `${process.env.HOME || "."}/.config/lvn-agent/figma-ws/certs`;
+  const certPath = process.env.FIGMA_SOCKET_TLS_CERT || `${certsDir}/localhost.pem`;
+  const keyPath = process.env.FIGMA_SOCKET_TLS_KEY || `${certsDir}/localhost-key.pem`;
+  if (existsSync(certPath) && existsSync(keyPath)) {
+    return { cert: Bun.file(certPath), key: Bun.file(keyPath) };
+  }
+  return undefined;
+}
+const tlsOptions = resolveTls();
+
 // Store clients by channel
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
+const announcedPluginChannels = new Set<string>();
+const pluginClientsByChannel = new Map<string, Set<ServerWebSocket<any>>>();
+let lastPluginChannel: string | null = null;
+let lastActivityAt = Date.now();
 
 // Keep track of channel statistics
 const stats = {
@@ -28,8 +58,87 @@ const stats = {
   errors: 0
 };
 
+function getChannelSummaries() {
+  return Array.from(channels.entries()).map(([name, clients]) => ({
+    name,
+    clientCount: clients.size
+  }));
+}
+
+function getDetailedChannelSummaries() {
+  return Array.from(channels.entries()).map(([name, clients]) => {
+    const pluginClientCount = pluginClientsByChannel.get(name)?.size || 0;
+    return {
+      name,
+      clientCount: clients.size,
+      pluginClientCount,
+      bridgeClientCount: Math.max(0, clients.size - pluginClientCount)
+    };
+  });
+}
+
+function getActivePluginChannels() {
+  return Array.from(pluginClientsByChannel.entries())
+    .filter(([, clients]) => clients.size > 0)
+    .map(([name]) => name);
+}
+
+function getAvailability() {
+  const activePluginChannels = getActivePluginChannels();
+  const pluginConnected = activePluginChannels.length > 0;
+
+  return {
+    socketHealthy: true,
+    pluginConnected,
+    needsPluginConnection: !pluginConnected,
+    recommendedAction: pluginConnected
+      ? "Native Figma plugin channel is connected."
+      : "Open the Figma plugin. Native auto-connect should reconnect it to the socket automatically."
+  };
+}
+
+function markActivity() {
+  lastActivityAt = Date.now();
+}
+
+function removeClientFromChannels(ws: ServerWebSocket<any>, clientId: string, reason: string) {
+  channels.forEach((clients, channelName) => {
+    if (clients.delete(ws)) {
+      logger.debug(`Removed client ${clientId} from channel ${channelName} due to ${reason}`);
+      if (clients.size === 0) {
+        channels.delete(channelName);
+        logger.debug(`Deleted empty channel: ${channelName}`);
+      }
+    }
+  });
+
+  pluginClientsByChannel.forEach((clients, channelName) => {
+    if (clients.delete(ws)) {
+      logger.debug(`Removed plugin client ${clientId} from channel ${channelName} due to ${reason}`);
+      if (clients.size === 0) {
+        pluginClientsByChannel.delete(channelName);
+        logger.debug(`Deleted empty plugin channel: ${channelName}`);
+      }
+    }
+  });
+}
+
+function announcePluginChannel(channelName: string) {
+  if (announcedPluginChannels.has(channelName)) {
+    return;
+  }
+
+  announcedPluginChannels.add(channelName);
+  lastPluginChannel = channelName;
+
+  logger.info(`Plugin channel ready: ${channelName}`);
+  // Plain output makes the channel easy to capture from `bun run socket`.
+  console.log(`CHANNEL_ID=${channelName}`);
+}
+
 function handleConnection(ws: ServerWebSocket<any>) {
   // Track connection statistics
+  markActivity();
   stats.totalConnections++;
   stats.activeConnections++;
   
@@ -51,42 +160,13 @@ function handleConnection(ws: ServerWebSocket<any>) {
     stats.errors++;
   }
 
-  ws.close = () => {
-    logger.info(`Client disconnected: ${clientId}`);
-    stats.activeConnections--;
-
-    // Remove client from their channel
-    channels.forEach((clients, channelName) => {
-      if (clients.has(ws)) {
-        clients.delete(ws);
-        logger.debug(`Removed client ${clientId} from channel: ${channelName}`);
-
-        // Notify other clients in same channel
-        try {
-          clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify({
-                type: "system",
-                message: "A client has left the channel",
-                channel: channelName
-              }));
-              stats.messagesSent++;
-            }
-          });
-        } catch (error) {
-          logger.error(`Error notifying channel ${channelName} about client disconnect:`, error);
-          stats.errors++;
-        }
-      }
-    });
-  };
 }
 
-const server = Bun.serve({
-  port: 3055,
-  // uncomment this to allow connections in windows wsl
-  // hostname: "0.0.0.0",
-  fetch(req: Request, server: Server) {
+// Shared handlers — spread into both the ws:// and wss:// listeners so they
+// operate on the same module-scoped channel state.
+const baseHandlers = {
+  // uncomment to allow connections in windows wsl: hostname: "0.0.0.0"
+  fetch(req: Request, server: Server<any>) {
     const url = new URL(req.url);
     
     // Log incoming requests
@@ -99,6 +179,9 @@ const server = Bun.serve({
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          // Chrome Private Network Access: a public-origin (https://figma.com)
+          // request to loopback fires a preflight that must be granted explicitly.
+          "Access-Control-Allow-Private-Network": "true",
         },
       });
     }
@@ -108,7 +191,12 @@ const server = Bun.serve({
       return new Response(JSON.stringify({
         status: "running",
         uptime: process.uptime(),
-        stats
+        stats,
+        lastPluginChannel,
+        channels: getChannelSummaries(),
+        channelDetails: getDetailedChannelSummaries(),
+        activePluginChannels: getActivePluginChannels(),
+        availability: getAvailability()
       }), {
         headers: {
           "Content-Type": "application/json",
@@ -146,6 +234,7 @@ const server = Bun.serve({
     open: handleConnection,
     message(ws: ServerWebSocket<any>, message: string | Buffer) {
       try {
+        markActivity();
         stats.messagesReceived++;
         const clientId = ws.data?.clientId || "unknown";
         
@@ -174,6 +263,15 @@ const server = Bun.serve({
           const channelClients = channels.get(channelName)!;
           channelClients.add(ws);
           logger.info(`Client ${clientId} joined channel: ${channelName}`);
+
+          // The plugin emits a bare join payload; the MCP bridge sends a wrapped command.
+          if (!data.message) {
+            if (!pluginClientsByChannel.has(channelName)) {
+              pluginClientsByChannel.set(channelName, new Set());
+            }
+            pluginClientsByChannel.get(channelName)!.add(ws);
+            announcePluginChannel(channelName);
+          }
 
           // Notify client they joined successfully
           try {
@@ -318,27 +416,47 @@ const server = Bun.serve({
       }
     },
     close(ws: ServerWebSocket<any>, code: number, reason: string) {
+      markActivity();
       const clientId = ws.data?.clientId || "unknown";
       logger.info(`WebSocket closed for client ${clientId}: Code ${code}, Reason: ${reason || 'No reason provided'}`);
-      
-      // Remove client from their channel
-      channels.forEach((clients, channelName) => {
-        if (clients.delete(ws)) {
-          logger.debug(`Removed client ${clientId} from channel ${channelName} due to connection close`);
-        }
-      });
-      
-      stats.activeConnections--;
+
+      removeClientFromChannels(ws, clientId, "connection close");
+      stats.activeConnections = Math.max(0, stats.activeConnections - 1);
     },
     drain(ws: ServerWebSocket<any>) {
       const clientId = ws.data?.clientId || "unknown";
       logger.debug(`WebSocket backpressure relieved for client ${clientId}`);
     }
   }
-});
+};
 
-logger.info(`Claude to Figma WebSocket server running on port ${server.port}`);
-logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
+const wsServer = Bun.serve({ port: SOCKET_PORT, ...(baseHandlers as any) });
+logger.info(`Claude to Figma ws:// server running on ws://localhost:${wsServer.port} (Figma Desktop + MCP bridge)`);
+logger.info(`Status endpoint available at http://localhost:${wsServer.port}/status`);
+
+let wssServer: ReturnType<typeof Bun.serve> | undefined;
+if (tlsOptions) {
+  wssServer = Bun.serve({ port: SOCKET_WSS_PORT, tls: tlsOptions, ...(baseHandlers as any) });
+  logger.info(`TLS enabled: wss://localhost:${wssServer.port} (Figma web app / browser)`);
+} else {
+  logger.info("TLS not configured (no cert at ~/.config/lvn-agent/figma-ws/certs) — web-app/browser path disabled; run figma-ws/setup.sh to enable wss://");
+}
+
+if (IDLE_TTL_MS > 0) {
+  logger.info(`Idle shutdown enabled after ${IDLE_TTL_MS / 1000}s with no socket clients`);
+  setInterval(() => {
+    if (stats.activeConnections > 0 || channels.size > 0) {
+      return;
+    }
+
+    if (Date.now() - lastActivityAt < IDLE_TTL_MS) {
+      return;
+    }
+
+    logger.info("No active Figma socket clients; exiting idle socket process");
+    process.exit(0);
+  }, IDLE_CHECK_MS).unref();
+}
 
 // Print server stats every 5 minutes
 setInterval(() => {

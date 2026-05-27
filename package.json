@@ -20,8 +20,12 @@
   ],
   "type": "module",
   "scripts": {
-    "start": "bun run dist/talk_to_figma_mcp/server.js",
+    "start": "node dist/talk_to_figma_mcp/server.js --transport=stdio",
+    "mcp:http": "node dist/talk_to_figma_mcp/server.js --transport=http --host=127.0.0.1 --mcp-port=3846",
     "socket": "bun run dist/socket.js",
+    "socket:wait-channel": "node scripts/socket-wait-channel.js",
+    "native:bootstrap": "node scripts/native-bootstrap.js",
+    "native:doctor": "node scripts/native-doctor.js",
     "setup": "./scripts/setup.sh",
     "build": "tsup && chmod +x dist/talk_to_figma_mcp/server.js dist/socket.js",
     "build:win": "tsup",
@@ -48,7 +52,7 @@
     "typescript": "^5.8.3"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "latest",
+    "@modelcontextprotocol/sdk": "1.28.0",
     "uuid": "latest",
     "ws": "latest",
     "zod": "^3.25.0"
