@@ -1,7 +1,14 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { sendCommandToFigma, joinChannel } from "../utils/websocket.js";
-import { filterFigmaNode } from "../utils/figma-helpers.js";
+import {
+  clearChannelAlias,
+  getCurrentChannel,
+  getSocketStatus,
+  joinChannel,
+  sendCommandToFigma,
+  setChannelAlias,
+} from "../utils/websocket";
+import { filterFigmaNode } from "../utils/figma-helpers";
 
 /**
  * Register document-related tools to the MCP server
@@ -298,12 +305,130 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
+  // List Figma Targets Tool
+  server.tool(
+    "list_figma_targets",
+    "List active Figma plugin channels and their friendly aliases",
+    {},
+    async () => {
+      try {
+        const status = await getSocketStatus();
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                currentChannel: getCurrentChannel(),
+                activePluginTargets: status?.activePluginTargets ?? [],
+                channelDetails: status?.channelDetails ?? [],
+                channelAliases: status?.channelAliases ?? [],
+                availability: status?.availability ?? null,
+              }, null, 2),
+            },
+          ],
+        };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error listing Figma targets: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // Set Channel Alias Tool
+  server.tool(
+    "set_channel_alias",
+    "Bind a friendly alias to a Figma plugin channel for easier target selection",
+    {
+      alias: z.string().describe("Friendly target alias, for example ui-wireframes or arch-diagrams"),
+      channel: z.string().optional().describe("Raw channel id. Defaults to the current channel or the only active plugin channel."),
+    },
+    async ({ alias, channel }) => {
+      try {
+        const status = await getSocketStatus();
+        const activeChannels = status?.activePluginChannels ?? [];
+        const targetChannel = channel || getCurrentChannel() || (activeChannels.length === 1 ? activeChannels[0] : null);
+
+        if (!targetChannel) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Provide a channel id, or connect/select exactly one active Figma plugin channel first.",
+              },
+            ],
+          };
+        }
+
+        const binding = await setChannelAlias(targetChannel, alias);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                message: `Alias ${binding.alias} is bound to channel ${binding.channel}`,
+                binding,
+              }, null, 2),
+            },
+          ],
+        };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error setting channel alias: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // Clear Channel Alias Tool
+  server.tool(
+    "clear_channel_alias",
+    "Clear a friendly channel alias by alias or channel id",
+    {
+      reference: z.string().describe("Alias or raw channel id to clear"),
+    },
+    async ({ reference }) => {
+      try {
+        const binding = await clearChannelAlias(reference);
+        return {
+          content: [
+            {
+              type: "text",
+              text: binding
+                ? `Cleared alias ${binding.alias} from channel ${binding.channel}`
+                : `No alias was bound for ${reference}`,
+            },
+          ],
+        };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error clearing channel alias: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
   // Join Channel Tool
   server.tool(
     "join_channel",
-    "Join a specific channel to communicate with Figma",
+    "Join a specific channel or friendly alias to communicate with Figma",
     {
-      channel: z.string().describe("The name of the channel to join"),
+      channel: z.string().describe("The raw channel id or friendly alias to join"),
     },
     async ({ channel }) => {
       try {

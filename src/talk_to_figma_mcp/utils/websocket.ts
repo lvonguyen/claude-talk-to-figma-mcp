@@ -3,15 +3,27 @@ import { v4 as uuidv4 } from "uuid";
 import { logger } from "./logger";
 import { serverUrl, defaultPort, WS_URL, reconnectInterval } from "../config/config";
 import { CommandProgressUpdate, FigmaCommand, PendingRequest, ProgressMessage } from "../types";
+import { normalizeAliasKey } from "./channel-aliases";
 
 interface SocketAvailability {
   needsPluginConnection?: boolean;
   recommendedAction?: string;
 }
 
-interface SocketStatus {
+interface SocketTarget {
+  channel: string;
+  alias?: string | null;
+  aliasKey?: string | null;
+  label?: string;
+}
+
+export interface SocketStatus {
   activePluginChannels?: string[];
+  activePluginTargets?: SocketTarget[];
+  channelDetails?: SocketTarget[];
+  channelAliases?: Array<SocketTarget & { active?: boolean }>;
   lastPluginChannel?: string | null;
+  lastPluginTarget?: SocketTarget | null;
   availability?: SocketAvailability;
 }
 
@@ -36,6 +48,14 @@ function getStatusUrl(port: number): string {
   }
 
   return `https://${serverUrl}/status`;
+}
+
+function getAliasUrl(port: number): string {
+  if (serverUrl === "localhost") {
+    return `http://127.0.0.1:${port}/channels/alias`;
+  }
+
+  return `https://${serverUrl}/channels/alias`;
 }
 
 function clearReconnectTimer() {
@@ -223,6 +243,74 @@ export async function getSocketStatus(port: number = defaultPort): Promise<Socke
   }
 }
 
+function resolveChannelFromStatus(status: SocketStatus | null, reference: string): string | null {
+  const rawReference = reference.trim();
+  if (!rawReference) {
+    return null;
+  }
+
+  const targets = [
+    ...(status?.activePluginTargets ?? []),
+    ...(status?.channelDetails ?? []),
+    ...(status?.channelAliases ?? []),
+  ];
+
+  const exactChannel = targets.find((target) => target.channel === rawReference);
+  if (exactChannel) {
+    return exactChannel.channel;
+  }
+
+  try {
+    const aliasKey = normalizeAliasKey(rawReference);
+    const aliasTarget = targets.find((target) => target.aliasKey === aliasKey);
+    return aliasTarget?.channel ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveChannelReference(reference: string, port: number = defaultPort): Promise<string> {
+  const status = await getSocketStatus(port);
+  return resolveChannelFromStatus(status, reference) ?? reference;
+}
+
+export async function setChannelAlias(
+  channel: string,
+  alias: string,
+  port: number = defaultPort
+): Promise<SocketTarget> {
+  const response = await fetch(getAliasUrl(port), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ channel, alias }),
+  });
+
+  const body = await response.json() as { binding?: SocketTarget; error?: string };
+  if (!response.ok || !body.binding) {
+    throw new Error(body.error ?? `Failed to bind channel alias: HTTP ${response.status}`);
+  }
+
+  return body.binding;
+}
+
+export async function clearChannelAlias(
+  reference: string,
+  port: number = defaultPort
+): Promise<SocketTarget | null> {
+  const response = await fetch(`${getAliasUrl(port)}?reference=${encodeURIComponent(reference)}`, {
+    method: "DELETE",
+  });
+
+  const body = await response.json() as { binding?: SocketTarget | null; error?: string };
+  if (!response.ok) {
+    throw new Error(body.error ?? `Failed to clear channel alias: HTTP ${response.status}`);
+  }
+
+  return body.binding ?? null;
+}
+
 async function ensureActiveChannel(port: number = defaultPort): Promise<string> {
   if (currentChannel) {
     return currentChannel;
@@ -347,17 +435,18 @@ export async function connectToFigma(port: number = defaultPort): Promise<void> 
 }
 
 export async function joinChannel(channelName: string, port: number = defaultPort): Promise<void> {
-  if (currentChannel === channelName) {
+  const resolvedChannel = await resolveChannelReference(channelName, port);
+  if (currentChannel === resolvedChannel) {
     return;
   }
 
   await ensureSocketOpen(port);
 
   try {
-    await dispatchCommand("join", { channel: channelName });
-    currentChannel = channelName;
+    await dispatchCommand("join", { channel: resolvedChannel });
+    currentChannel = resolvedChannel;
     await dispatchCommand("ping", {}, 12000);
-    logger.info(`Joined channel: ${channelName}`);
+    logger.info(`Joined channel: ${resolvedChannel}`);
   } catch (error) {
     currentChannel = null;
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);

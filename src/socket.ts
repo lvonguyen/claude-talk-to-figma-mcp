@@ -1,5 +1,13 @@
 import { Server, ServerWebSocket } from "bun";
 import { existsSync } from "fs";
+import {
+  bindChannelAlias,
+  getChannelAlias,
+  getChannelAliasSummary,
+  loadChannelAliasRegistry,
+  saveChannelAliasRegistry,
+  unbindChannelAlias,
+} from "./talk_to_figma_mcp/utils/channel-aliases";
 
 // Enhanced logging system
 const logger = {
@@ -46,6 +54,7 @@ const tlsOptions = resolveTls();
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
 const announcedPluginChannels = new Set<string>();
 const pluginClientsByChannel = new Map<string, Set<ServerWebSocket<any>>>();
+const channelAliases = loadChannelAliasRegistry();
 let lastPluginChannel: string | null = null;
 let lastActivityAt = Date.now();
 
@@ -61,6 +70,8 @@ const stats = {
 function getChannelSummaries() {
   return Array.from(channels.entries()).map(([name, clients]) => ({
     name,
+    alias: getChannelAlias(channelAliases, name)?.alias ?? null,
+    aliasKey: getChannelAlias(channelAliases, name)?.aliasKey ?? null,
     clientCount: clients.size
   }));
 }
@@ -68,8 +79,11 @@ function getChannelSummaries() {
 function getDetailedChannelSummaries() {
   return Array.from(channels.entries()).map(([name, clients]) => {
     const pluginClientCount = pluginClientsByChannel.get(name)?.size || 0;
+    const alias = getChannelAlias(channelAliases, name);
     return {
       name,
+      alias: alias?.alias ?? null,
+      aliasKey: alias?.aliasKey ?? null,
       clientCount: clients.size,
       pluginClientCount,
       bridgeClientCount: Math.max(0, clients.size - pluginClientCount)
@@ -81,6 +95,32 @@ function getActivePluginChannels() {
   return Array.from(pluginClientsByChannel.entries())
     .filter(([, clients]) => clients.size > 0)
     .map(([name]) => name);
+}
+
+function getActivePluginTargets() {
+  return getActivePluginChannels().map((channel) => {
+    const alias = getChannelAlias(channelAliases, channel);
+    return {
+      channel,
+      alias: alias?.alias ?? null,
+      aliasKey: alias?.aliasKey ?? null,
+      label: alias?.alias ?? channel,
+    };
+  });
+}
+
+function getLastPluginTarget() {
+  if (!lastPluginChannel) {
+    return null;
+  }
+
+  const alias = getChannelAlias(channelAliases, lastPluginChannel);
+  return {
+    channel: lastPluginChannel,
+    alias: alias?.alias ?? null,
+    aliasKey: alias?.aliasKey ?? null,
+    label: alias?.alias ?? lastPluginChannel,
+  };
 }
 
 function getAvailability() {
@@ -99,6 +139,10 @@ function getAvailability() {
 
 function markActivity() {
   lastActivityAt = Date.now();
+}
+
+function persistChannelAliases() {
+  saveChannelAliasRegistry(channelAliases);
 }
 
 function removeClientFromChannels(ws: ServerWebSocket<any>, clientId: string, reason: string) {
@@ -166,7 +210,7 @@ function handleConnection(ws: ServerWebSocket<any>) {
 // operate on the same module-scoped channel state.
 const baseHandlers = {
   // uncomment to allow connections in windows wsl: hostname: "0.0.0.0"
-  fetch(req: Request, server: Server<any>) {
+  async fetch(req: Request, server: Server<any>) {
     const url = new URL(req.url);
     
     // Log incoming requests
@@ -188,14 +232,18 @@ const baseHandlers = {
 
     // Handle status endpoint
     if (url.pathname === "/status") {
+      const activePluginChannels = getActivePluginChannels();
       return new Response(JSON.stringify({
         status: "running",
         uptime: process.uptime(),
         stats,
         lastPluginChannel,
+        lastPluginTarget: getLastPluginTarget(),
         channels: getChannelSummaries(),
         channelDetails: getDetailedChannelSummaries(),
-        activePluginChannels: getActivePluginChannels(),
+        channelAliases: getChannelAliasSummary(channelAliases, activePluginChannels),
+        activePluginChannels,
+        activePluginTargets: getActivePluginTargets(),
         availability: getAvailability()
       }), {
         headers: {
@@ -203,6 +251,82 @@ const baseHandlers = {
           "Access-Control-Allow-Origin": "*"
         }
       });
+    }
+
+    if (url.pathname === "/channels/alias" && req.method === "POST") {
+      try {
+        const body = await req.json() as { channel?: unknown; alias?: unknown };
+        if (typeof body.channel !== "string" || typeof body.alias !== "string") {
+          return new Response(JSON.stringify({
+            error: "Expected JSON body with string channel and alias",
+          }), {
+            status: 400,
+            headers: {
+              "Content-Type": "application/json",
+              "Access-Control-Allow-Origin": "*",
+            },
+          });
+        }
+
+        const binding = bindChannelAlias(channelAliases, body.channel, body.alias);
+        persistChannelAliases();
+        markActivity();
+
+        return new Response(JSON.stringify({
+          ok: true,
+          binding,
+          target: {
+            channel: binding.channel,
+            alias: binding.alias,
+            aliasKey: binding.aliasKey,
+            label: binding.alias,
+          },
+        }), {
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      } catch (error) {
+        return new Response(JSON.stringify({
+          error: error instanceof Error ? error.message : String(error),
+        }), {
+          status: 400,
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      }
+    }
+
+    if (url.pathname === "/channels/alias" && req.method === "DELETE") {
+      try {
+        const reference = url.searchParams.get("reference") || "";
+        const binding = unbindChannelAlias(channelAliases, reference);
+        persistChannelAliases();
+        markActivity();
+
+        return new Response(JSON.stringify({
+          ok: true,
+          binding,
+        }), {
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      } catch (error) {
+        return new Response(JSON.stringify({
+          error: error instanceof Error ? error.message : String(error),
+        }), {
+          status: 400,
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      }
     }
 
     // Handle WebSocket upgrade
@@ -275,10 +399,13 @@ const baseHandlers = {
 
           // Notify client they joined successfully
           try {
+            const alias = getChannelAlias(channelAliases, channelName);
             ws.send(JSON.stringify({
               type: "system",
               message: `Joined channel: ${channelName}`,
-              channel: channelName
+              channel: channelName,
+              alias: alias?.alias ?? null,
+              aliasKey: alias?.aliasKey ?? null,
             }));
             stats.messagesSent++;
 
@@ -288,7 +415,9 @@ const baseHandlers = {
                 id: data.id,
                 result: "Connected to channel: " + channelName,
               },
-              channel: channelName
+              channel: channelName,
+              alias: alias?.alias ?? null,
+              aliasKey: alias?.aliasKey ?? null,
             }));
             stats.messagesSent++;
             

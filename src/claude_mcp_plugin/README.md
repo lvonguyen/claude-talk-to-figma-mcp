@@ -103,6 +103,19 @@ if (figma.editorType === 'dev') {
 | `editorType does not include "dev"` | Plugin opened in Dev Mode tab | Use a separate Dev Mode manifest; the design bridge intentionally stays `["figma"]` |
 | File greyed out in import dialog | macOS quarantine/provenance xattr | Run `xattr -cr src/claude_mcp_plugin/` |
 
+## Channel Aliases
+
+The local socket status endpoint exposes both raw channel IDs and optional
+friendly aliases for activity monitors and multi-file routing. Use MCP tools:
+
+- `list_figma_targets` to show active channels and aliases.
+- `set_channel_alias` to bind a name such as `ui-wireframes` or `arch-diagrams`.
+- `clear_channel_alias` to remove a binding.
+
+Aliases are stored locally at
+`~/.config/lvn-agent/figma-mcp/channel-aliases.json` by default. Set
+`FIGMA_MCP_CHANNEL_ALIASES_PATH` to use a different file.
+
 ## References
 
 - [Figma Plugin Manifest](https://developers.figma.com/docs/plugins/manifest/)
